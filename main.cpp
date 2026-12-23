@@ -84,30 +84,35 @@ void backward(const Value& output) {
     }
 }
 
+double forward(double a_data, double b_data) {
+    Value a{a_data};
+    Value b{b_data};
+
+    Value d = a*b;
+    Value e = d+a;
+    Value L = d*e;
+
+    return L.node->data;
+}
+
 int main() {
+    const double h = 1e-5;
+    const double slope_a = (forward(2.0 + h, 3.0) - forward(2.0 - h, 3.0)) / (2*h);
+    const double slope_b = (forward(2.0, 3.0 + h) - forward(2.0, 3.0 - h)) / (2*h);
+
     Value a{2.0};
     Value b{3.0};
 
-    Value L = a * b + a;
+    Value d = a*b;
+    Value e = d+a;
+    Value L = d*e;
 
     backward(L);
-    print("L", L);
+
     print("a", a);
+    std::cout << slope_a << "\n\n";
     print("b", b);
-
-    Value a2{2.0};
-    Value b2{3.0};
-
-    Value d = a2 * b2;
-    Value e = d + a2;
-    L = d * e;
-
-    backward(L);
-    print("L", L);
-    print("d", d);
-    print("e", e);
-    print("a2", a2);
-    print("b2", b2);
+    std::cout << slope_b << "\n\n";
 
     return 0;
 }
