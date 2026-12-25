@@ -41,9 +41,7 @@ void backward_step(const Node& node) {
 
     switch (node.op) {
         case Operator::ADD: 
-            if (n1!=nullptr) {
-                n1->grad += node.grad;
-            }
+            n1->grad += node.grad;
             n2->grad += node.grad;
             break;
 

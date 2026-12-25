@@ -1,30 +1,73 @@
 #include <iostream>
 #include <vector>
+#include <unordered_set>
 #include <stdexcept>
+#include <memory>
+#include <functional>
 
-struct Tensor {
-    std::size_t rows;
-    std::size_t cols;
+enum class Operator { NONE, ADD, MATMUL };
+
+struct TensorNode {
+    std::size_t rows = 0;
+    std::size_t cols = 0;
     std::vector<double> data;
-
-    Tensor(size_t num_rows, size_t num_col) {
-        this->rows = num_rows;
-        this->cols = num_col;
-        this->data = std::vector<double>(num_col*num_rows, 0.0);
+    std::vector<double> grads;
+    std::vector<std::shared_ptr<TensorNode>> inputs = {};
+    Operator op = Operator::NONE;
+    
+    double& data_at(std::size_t row, std::size_t col) {
+        return this->data[(row*this->cols)+col];
     }
 
-    double& at(int row, int col) {
-        return data[(row*this->cols)+col];
-    }
-
-    double at(int row, int col) const {
+    double data_at(std::size_t row, std::size_t col) const {
         return data[(row*cols)+col];
     }
 
-    void print() const {
-        for (std::size_t i=0; i<this->rows; i++) {
-            for (std::size_t j=0; j<this->cols; j++) {
-                std::cout << at(i, j) << " ";
+    double& grad_at(std::size_t row, std::size_t col) {
+        return this->grads[(row*this->cols)+col];
+    }
+
+    double grad_at(std::size_t row, std::size_t col) const {
+        return grads[(row*cols)+col];
+    }
+};
+
+struct Tensor {
+    std::shared_ptr<TensorNode> node;
+
+    Tensor(std::size_t num_rows, std::size_t num_cols) 
+    : node(std::make_shared<TensorNode>(num_rows, num_cols, std::vector<double>(num_cols*num_rows), std::vector<double>(num_cols*num_rows))) {}
+
+    double& data_at(std::size_t row, std::size_t col) {
+        return this->node->data_at(row, col);
+    }
+
+    double data_at(std::size_t row, std::size_t col) const {
+        return node->data_at(row, col);
+    }
+
+    double& grad_at(std::size_t row, std::size_t col) {
+        return this->node->grad_at(row, col);
+    }
+
+    double grad_at(std::size_t row, std::size_t col) const {
+        return node->grad_at(row, col);
+    }
+
+    void print_data() const {
+        for (std::size_t i=0; i<this->node->rows; i++) {
+            for (std::size_t j=0; j<this->node->cols; j++) {
+                std::cout << data_at(i, j) << " ";
+            }
+            std::cout << "\n";
+        }
+    }
+
+
+    void print_grad() const {
+        for (std::size_t i=0; i<this->node->rows; i++) {
+            for (std::size_t j=0; j<this->node->cols; j++) {
+                std::cout << grad_at(i, j) << " ";
             }
             std::cout << "\n";
         }
@@ -32,55 +75,153 @@ struct Tensor {
 };
 
 Tensor operator+(const Tensor& t1, const Tensor& t2) {
-    if (t1.cols != t2.cols || t1.rows != t2.rows) throw std::invalid_argument("attempted to add to tensors of different sizes");
+    if (t1.node->cols != t2.node->cols || t1.node->rows != t2.node->rows) throw std::invalid_argument("operator+: attempted to add two tensors of different sizes");
 
-    Tensor t(t1.rows, t1.cols);
+    Tensor t(t1.node->rows, t1.node->cols);
 
-    for (std::size_t i=0; i<t1.data.size(); i++) {
-        t.data[i] = t1.data[i] + t2.data[i];
+    for (std::size_t i=0; i<t1.node->data.size(); i++) {
+        t.node->data[i] = t1.node->data[i] + t2.node->data[i];
     }
+
+    t.node->inputs.push_back(t1.node);
+    t.node->inputs.push_back(t2.node);
+    t.node->op = Operator::ADD;
 
     return t;
 }
 
 Tensor matmul(const Tensor& t1, const Tensor& t2) {
-    if (t1.cols != t2.rows) throw std::invalid_argument("Attempted matrix multiplication with incompatible matrices");
+    if (t1.node->cols != t2.node->rows) throw std::invalid_argument("matmul: Attempted matrix multiplication with incompatible matrices");
 
-    Tensor out(t1.rows, t2.cols);
+    Tensor out(t1.node->rows, t2.node->cols);
 
-    for (std::size_t row=0; row<t1.rows; row++) {
-        for (std::size_t k=0; k<t1.cols; k++) {
-            const double scale = t1.at(row, k);
-            for (std::size_t col = 0; col < t2.cols; col++) {
-                out.at(row, col) +=  scale * t2.at(k, col);
+    for (std::size_t row=0; row<t1.node->rows; row++) {
+        for (std::size_t k=0; k<t1.node->cols; k++) {
+            const double scale = t1.data_at(row, k);
+            for (std::size_t col = 0; col < t2.node->cols; col++) {
+                out.data_at(row, col) +=  scale * t2.data_at(k, col);
             }
         }
     }
 
+    out.node->inputs.push_back(t1.node);
+    out.node->inputs.push_back(t2.node);
+    out.node->op = Operator::MATMUL;
+
     return out;
 }
 
+void backward_step(const TensorNode& node) {
+    switch (node.op) {
+        case Operator::ADD: {
+            const std::shared_ptr<TensorNode>& t1 = node.inputs[0];
+            const std::shared_ptr<TensorNode>& t2 = node.inputs[1];
+            for (std::size_t i=0; i<node.grads.size(); i++) {
+                t1->grads[i] += node.grads[i];
+                t2->grads[i] += node.grads[i];
+            } 
+            break;
+        }
+        case Operator::MATMUL: {
+            const std::shared_ptr<TensorNode>& t1 = node.inputs[0];
+            const std::shared_ptr<TensorNode>& t2 = node.inputs[1];
+
+            for (std::size_t row=0; row<t1->rows; row++) {
+                for (std::size_t col_a=0; col_a<t1->cols; col_a++) {
+                    for (std::size_t col_b=0; col_b<t2->cols; col_b++) {
+                        t1->grads[(row*t1->cols)+col_a] += 
+                            t2->data[(col_a*t2->cols)+col_b]*node.grads[(row*node.cols)+col_b];
+                        t2->grads[(col_a*t2->cols)+col_b] += 
+                            t1->data[(row*t1->cols)+col_a]*node.grads[(row*node.cols)+col_b];
+                    }
+                }
+            }
+
+            break;
+        }
+        case Operator::NONE:
+            break;
+    }
+}
+
+
+void make_node_list(TensorNode *node, std::vector<TensorNode*> &order, std::unordered_set<TensorNode*> &visited) {
+    if (visited.find(node) != visited.end()) {
+        return;
+    }
+
+    visited.insert(node);
+
+    for (const auto& n : node->inputs) {
+        make_node_list(n.get(), order, visited);
+    }
+
+    order.push_back(node);
+}
+
+void backward(const Tensor& output) {
+    if (output.node->cols!=1 || output.node->rows!=1) throw std::invalid_argument("backward: Output tensor must be 1x1");
+
+    output.node->grad_at(0, 0) = 1;
+
+    std::vector<TensorNode*> nodes_vec;
+    std::unordered_set<TensorNode*> visited_nodes;
+
+    make_node_list(output.node.get(), nodes_vec, visited_nodes);
+    int num_nodes = nodes_vec.size();
+
+    for (int i=(num_nodes-1); i>=0; i--) {
+        backward_step(*(nodes_vec[i]));
+    }
+}
+
+double max_grad_error(Tensor& param, const std::function<double()>& loss) {
+    const double h = 1e-5;
+    double worst = 0.0;
+
+    for (std::size_t i = 0; i < param.node->data.size(); i++) {
+        const double original = param.node->data[i];
+
+        param.node->data[i] = original + h;
+        const double loss_up = loss();
+
+        param.node->data[i] = original - h;
+        const double loss_down = loss();
+
+        param.node->data[i] = original;
+
+        const double measured = (loss_up - loss_down) / (2.0 * h);
+        worst = std::max(worst, std::abs(measured - param.node->grads[i]));
+    }
+
+    return worst;
+}
+
 int main() {
-    Tensor t1(2, 3);
-    Tensor t2(3, 2);
+    Tensor x(1, 3);
+    Tensor W(3, 2);
+    Tensor v(2, 1);
 
-    t1.at(0, 0) = 1;
-    t1.at(0, 1) = 2;
-    t1.at(0, 2) = 3;
-    t1.at(1, 0) = 4;
-    t1.at(1, 1) = 5;
-    t1.at(1, 2) = 6;
+    x.node->data = {1, 2, 3};
+    W.node->data = {7, 8, 9, 10, 11, 12};
+    v.node->data = {1, 2};
 
-    t2.at(0, 0) = 7;
-    t2.at(0, 1) = 8;
-    t2.at(1, 0) = 9;
-    t2.at(1, 1) = 10;
-    t2.at(2, 0) = 11;
-    t2.at(2, 1) = 12;
-   
-    Tensor t = matmul(t1, t2);
+    // the whole forward pass, so it can be rerun after every nudge
+    auto forward = [&]() {
+        Tensor h = matmul(x, W);
+        Tensor s = h + h;
+        return matmul(s, v);
+    };
 
-    t.print();
+    Tensor loss = forward();
+    backward(loss);
+
+    auto loss_value = [&]() { return forward().node->data[0]; };
+
+    std::cout << "worst gradient error (each should be under 1e-6)\n";
+    std::cout << "x: " << max_grad_error(x, loss_value) << "\n";
+    std::cout << "W: " << max_grad_error(W, loss_value) << "\n";
+    std::cout << "v: " << max_grad_error(v, loss_value) << "\n";
 
     return 0;
 }
