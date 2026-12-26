@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <memory>
 #include <functional>
+#include <cmath>
 
 enum class Operator { NONE, ADD, MATMUL };
 
@@ -197,31 +198,65 @@ double max_grad_error(Tensor& param, const std::function<double()>& loss) {
     return worst;
 }
 
+Tensor softmax(const Tensor& scores) {
+    Tensor probs(scores.node->rows, scores.node->cols);
+
+    for (std::size_t row=0; row<scores.node->rows; row++) {
+        double total = 0;
+        double row_max = scores.data_at(row, 0);
+
+        for (std::size_t col=0; col<scores.node->cols; col++) {
+            row_max = std::max(row_max, scores.data_at(row, col));
+        }
+
+        for (std::size_t col=0; col<scores.node->cols; col++) {
+            const double exp_score = std::exp(scores.data_at(row, col)-row_max);
+            probs.data_at(row, col) = exp_score;
+            total += exp_score;
+        }
+
+        for (std::size_t col=0; col<scores.node->cols; col++) {
+            probs.data_at(row, col) /= total;
+        }
+    }
+
+    return probs;
+}
+
+Tensor cross_entropy(const Tensor& scores, const std::vector<std::size_t>& targets) {
+    if (targets.size() != scores.node->rows) throw std::invalid_argument("cross_entropy: target size does not match num rows in scores");
+    
+    Tensor probs = softmax(scores);
+
+    double sum_ln = 0;
+    for (std::size_t row=0; row<scores.node->rows; row++) {
+        if (targets[row] >= scores.node->cols) throw std::invalid_argument("cross_entropy: bad targets key given.");
+        sum_ln += -std::log(probs.data_at(row, targets[row]));
+    }
+
+    Tensor T(1, 1);
+    T.node->data = {sum_ln/targets.size()};
+    return T;
+}
+
 int main() {
-    Tensor x(1, 3);
-    Tensor W(3, 2);
-    Tensor v(2, 1);
+    Tensor scores(2, 3);
+    scores.node->data = {2, 1, 0,
+                         2, 1, 0};
 
-    x.node->data = {1, 2, 3};
-    W.node->data = {7, 8, 9, 10, 11, 12};
-    v.node->data = {1, 2};
+    std::cout << "expect 1.40761\n";
+    cross_entropy(scores, {0, 2}).print_data();
 
-    // the whole forward pass, so it can be rerun after every nudge
-    auto forward = [&]() {
-        Tensor h = matmul(x, W);
-        Tensor s = h + h;
-        return matmul(s, v);
-    };
+    Tensor clueless(1, 3);
+    std::cout << "expect 1.09861\n";
+    cross_entropy(clueless, {1}).print_data();
 
-    Tensor loss = forward();
-    backward(loss);
-
-    auto loss_value = [&]() { return forward().node->data[0]; };
-
-    std::cout << "worst gradient error (each should be under 1e-6)\n";
-    std::cout << "x: " << max_grad_error(x, loss_value) << "\n";
-    std::cout << "W: " << max_grad_error(W, loss_value) << "\n";
-    std::cout << "v: " << max_grad_error(v, loss_value) << "\n";
+    try {
+        cross_entropy(scores, {0, 3});
+        std::cout << "ERROR: accepted a target past the last column\n";
+    } catch (const std::invalid_argument& e) {
+        std::cout << "bad target rejected, good: " << e.what() << "\n";
+    }
 
     return 0;
 }
