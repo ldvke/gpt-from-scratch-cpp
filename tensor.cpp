@@ -6,7 +6,7 @@
 #include <functional>
 #include <cmath>
 
-enum class Operator { NONE, ADD, MATMUL };
+enum class Operator { NONE, ADD, MATMUL, CROSS_ENTROPY };
 
 struct TensorNode {
     std::size_t rows = 0;
@@ -15,6 +15,8 @@ struct TensorNode {
     std::vector<double> grads;
     std::vector<std::shared_ptr<TensorNode>> inputs = {};
     Operator op = Operator::NONE;
+    std::vector<double> probs = {};
+    std::vector<std::size_t> targets = {};
     
     double& data_at(std::size_t row, std::size_t col) {
         return this->data[(row*this->cols)+col];
@@ -140,6 +142,19 @@ void backward_step(const TensorNode& node) {
 
             break;
         }
+        case Operator::CROSS_ENTROPY: {
+            TensorNode& scores = *node.inputs[0];
+
+            for (std::size_t row = 0; row < scores.rows; row++) {
+                for (std::size_t col = 0; col < scores.cols; col++) {
+                    const double said = node.probs[row * scores.cols + col];
+                    const double wanted = (col==node.targets[row]) ? 1 : 0;
+
+                    scores.grad_at(row, col) += ((said-wanted)/scores.rows)*node.grads[0];
+                }
+            }
+            break;
+        }
         case Operator::NONE:
             break;
     }
@@ -236,27 +251,38 @@ Tensor cross_entropy(const Tensor& scores, const std::vector<std::size_t>& targe
 
     Tensor T(1, 1);
     T.node->data = {sum_ln/targets.size()};
+    T.node->op = Operator::CROSS_ENTROPY;
+    T.node->inputs = {scores.node};
+    T.node->probs = probs.node->data;
+    T.node->targets = targets;
     return T;
 }
 
 int main() {
-    Tensor scores(2, 3);
-    scores.node->data = {2, 1, 0,
-                         2, 1, 0};
+    const std::vector<std::size_t> targets = {0, 2};
+    const double learning_rate = 0.1;
 
-    std::cout << "expect 1.40761\n";
-    cross_entropy(scores, {0, 2}).print_data();
+    Tensor x(2, 2);
+    Tensor W(2, 3);
+    x.node->data = {1, 2, 3, 4};
+    W.node->data = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6};
 
-    Tensor clueless(1, 3);
-    std::cout << "expect 1.09861\n";
-    cross_entropy(clueless, {1}).print_data();
+    for (int step = 0; step <= 1000; step++) {
+        Tensor loss = cross_entropy(matmul(x, W), targets);
+        backward(loss);
 
-    try {
-        cross_entropy(scores, {0, 3});
-        std::cout << "ERROR: accepted a target past the last column\n";
-    } catch (const std::invalid_argument& e) {
-        std::cout << "bad target rejected, good: " << e.what() << "\n";
+        if (step % 100 == 0) {
+            std::cout << "step " << step << "  loss " << loss.data_at(0, 0) << "\n";
+        }
+
+        for (std::size_t i=0; i<W.node->data.size(); i++) {
+            W.node->data[i] -= (learning_rate*W.node->grads[i]);
+            W.node->grads[i] = 0;
+        }
     }
+
+    std::cout << "final guesses (the answers are col 0, then col 2)\n";
+    softmax(matmul(x, W)).print_data();
 
     return 0;
 }
