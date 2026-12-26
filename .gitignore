@@ -1,0 +1,13 @@
+# compiled programs (Linux ones have no .exe)
+/tensor
+/main
+a.out
+*.exe
+
+# build leftovers
+*.o
+*.obj
+/build/
+
+# editor settings
+.vscode/
