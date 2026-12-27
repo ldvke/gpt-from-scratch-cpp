@@ -7,6 +7,11 @@
 #include <cmath>
 #include <set>
 #include <string>
+#include <fstream>
+#include <iterator>
+#include <algorithm>
+#include <cctype>
+#include <random>
 
 enum class Operator { NONE, ADD, MATMUL, CROSS_ENTROPY };
 
@@ -286,27 +291,47 @@ Tensor one_hot(const std::vector<std::size_t>& ids, const std::size_t size_vocab
     return input;
 }
 
+std::string to_lowercase(std::string text) {
+    for (char& c : text) {
+        c = std::tolower(static_cast<unsigned char>(c));
+    }
+    return text;
+}
+
+std::size_t sample(const Tensor& probs, std::mt19937& rng) {
+    if (probs.node->rows != 1) throw std::invalid_argument("sample: probability tensor must be of a single row.");
+    
+    std::discrete_distribution<std::size_t> dice(probs.node->data.begin(), probs.node->data.end());
+
+    return dice(rng);
+}
+
 int main() {
-    const std::string text = "hello";
+    std::ifstream file("input.txt");
+    if (!file) {
+        std::cout << "could not open input.txt, is it next to tensor.cpp?\n";
+        return 1;
+    }
+    const std::string raw((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+
+    const std::string text = to_lowercase(raw);
     const std::string vocab = make_vocab(text);
     const std::vector<std::size_t> ids = encode(text, vocab);
-    const double learning_rate = 1.0;
+    std::cout << text.size() << " characters, " << vocab.size() << " different ones\n";
 
-    // 1. const std::vector<std::size_t> inputs  = all ids but the last
-    // 2. const std::vector<std::size_t> targets = all ids but the first
-
-    const std::vector<std::size_t> inputs(ids.begin(), ids.end()-1);
-    const std::vector<std::size_t> targets(ids.begin()+1, ids.end());
+    const std::vector<std::size_t> inputs(ids.begin(), ids.end() - 1);
+    const std::vector<std::size_t> targets(ids.begin() + 1, ids.end());
+    const double learning_rate = 100.0;
 
     const Tensor x = one_hot(inputs, vocab.size());
     Tensor W(vocab.size(), vocab.size());
 
-    for (int step = 0; step <= 1000; step++) {
+    for (int step = 0; step <= 200; step++) {
         Tensor loss = cross_entropy(matmul(x, W), targets);
         backward(loss);
 
-        if (step % 100 == 0) {
-            std::cout << "step " << step << "  loss " << loss.data_at(0, 0) << "\n";
+        if (step % 20 == 0) {
+            std::cout << "step " << step << "  loss " << loss.data_at(0, 0) << std::endl;
         }
 
         for (std::size_t i = 0; i < W.node->data.size(); i++) {
@@ -315,8 +340,31 @@ int main() {
         }
     }
 
-    std::cout << "after e, h, l (columns are e h l o)\n";
-    softmax(matmul(one_hot({0, 1, 2}, vocab.size()), W)).print_data();
+    // the 3 likeliest letters after each of these
+    for (const char c : std::string("tqa ")) {
+        const Tensor probs = softmax(matmul(one_hot(encode(std::string(1, c), vocab), vocab.size()), W));
+        std::vector<std::size_t> order(vocab.size());
+        for (std::size_t i = 0; i < order.size(); i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            return probs.data_at(0, a) > probs.data_at(0, b);
+        });
+
+        std::cout << "after [" << c << "]:";
+        for (std::size_t i = 0; i < 3; i++) {
+            std::cout << "  [" << vocab[order[i]] << "] " << 100 * probs.data_at(0, order[i]) << "%";
+        }
+        std::cout << "\n";
+    }
+
+    std::mt19937 rng(42);
+    std::size_t id = encode("t", vocab)[0];
+
+    std::cout << "\n";
+    for (int i = 0; i < 300; i++) {
+        std::cout << vocab[id];
+        id = sample(softmax(matmul(one_hot({id}, vocab.size()), W)), rng);
+    }
+    std::cout << "\n";
 
     return 0;
 }
