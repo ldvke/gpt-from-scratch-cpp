@@ -5,6 +5,8 @@
 #include <memory>
 #include <functional>
 #include <cmath>
+#include <set>
+#include <string>
 
 enum class Operator { NONE, ADD, MATMUL, CROSS_ENTROPY };
 
@@ -258,14 +260,46 @@ Tensor cross_entropy(const Tensor& scores, const std::vector<std::size_t>& targe
     return T;
 }
 
-int main() {
-    const std::vector<std::size_t> targets = {0, 2};
-    const double learning_rate = 0.1;
+std::string make_vocab(const std::string& text) {
+    std::set<char> individual_letters(text.begin(), text.end());
+    return std::string(individual_letters.begin(), individual_letters.end());
+}
 
-    Tensor x(2, 2);
-    Tensor W(2, 3);
-    x.node->data = {1, 2, 3, 4};
-    W.node->data = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6};
+std::vector<std::size_t> encode(const std::string& text, const std::string& vocab) {
+    std::vector<std::size_t> ids;
+    ids.reserve(text.size());
+    for (char c : text) {
+        const std::size_t idx = vocab.find(c);
+        if (idx==std::string::npos) throw std::invalid_argument(std::string("encode: not in vocab: ") + c);
+        ids.push_back(idx);
+    }
+    return ids;
+}
+
+Tensor one_hot(const std::vector<std::size_t>& ids, const std::size_t size_vocab) {
+    Tensor input(ids.size(), size_vocab);
+
+    for (std::size_t row=0; row<ids.size(); row++) {
+        if (ids[row]>=size_vocab) throw std::invalid_argument("one_hot: id not registered in vocab.");
+        input.data_at(row, ids[row]) = 1;
+    }
+    return input;
+}
+
+int main() {
+    const std::string text = "hello";
+    const std::string vocab = make_vocab(text);
+    const std::vector<std::size_t> ids = encode(text, vocab);
+    const double learning_rate = 1.0;
+
+    // 1. const std::vector<std::size_t> inputs  = all ids but the last
+    // 2. const std::vector<std::size_t> targets = all ids but the first
+
+    const std::vector<std::size_t> inputs(ids.begin(), ids.end()-1);
+    const std::vector<std::size_t> targets(ids.begin()+1, ids.end());
+
+    const Tensor x = one_hot(inputs, vocab.size());
+    Tensor W(vocab.size(), vocab.size());
 
     for (int step = 0; step <= 1000; step++) {
         Tensor loss = cross_entropy(matmul(x, W), targets);
@@ -275,14 +309,14 @@ int main() {
             std::cout << "step " << step << "  loss " << loss.data_at(0, 0) << "\n";
         }
 
-        for (std::size_t i=0; i<W.node->data.size(); i++) {
-            W.node->data[i] -= (learning_rate*W.node->grads[i]);
+        for (std::size_t i = 0; i < W.node->data.size(); i++) {
+            W.node->data[i] -= learning_rate * W.node->grads[i];
             W.node->grads[i] = 0;
         }
     }
 
-    std::cout << "final guesses (the answers are col 0, then col 2)\n";
-    softmax(matmul(x, W)).print_data();
+    std::cout << "after e, h, l (columns are e h l o)\n";
+    softmax(matmul(one_hot({0, 1, 2}, vocab.size()), W)).print_data();
 
     return 0;
 }
