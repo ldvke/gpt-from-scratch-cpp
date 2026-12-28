@@ -1,4 +1,5 @@
 #include <iostream>
+#include <iomanip>
 #include <vector>
 #include <unordered_set>
 #include <stdexcept>
@@ -108,6 +109,43 @@ struct Block {
     Tensor forward(const Tensor& x) const {
         const Tensor h = x + attention(layer_norm(x), Wk, Wq, Wv);
         return (h + mlp(layer_norm(h), W1, W2));
+    }
+};
+
+Tensor embed(const Tensor& letters, const Tensor& positions, const std::vector<std::size_t>& ids);
+Tensor matmul(const Tensor& t1, const Tensor& t2);
+
+struct GPT {
+    Tensor letters;
+    Tensor positions;
+    std::vector<Block> blocks;
+    Tensor W;
+
+    GPT(std::size_t size_vocab, std::size_t max_length, std::size_t size, std::size_t count_blocks) :
+    letters(size_vocab, size), positions(max_length, size), W(size, size_vocab) {
+        for (std::size_t i=0; i<count_blocks; i++) blocks.emplace_back(size);
+    }
+
+    Tensor forward(const std::vector<std::size_t>& ids) const {
+        Tensor t = embed(letters, positions, ids);
+        for (const Block& block : blocks) {
+            t = block.forward(t);
+        }
+        return matmul(layer_norm(t), W);
+    }
+
+    std::vector<Tensor> params() const {
+        std::vector<Tensor> v{letters, positions};
+        for (const Block& block : blocks) {
+            v.push_back(block.Wk);
+            v.push_back(block.Wq);
+            v.push_back(block.Wv);
+            v.push_back(block.W1);
+            v.push_back(block.W2);
+        }
+        v.push_back(W);
+        
+        return v;
     }
 };
 
@@ -573,29 +611,44 @@ Tensor mlp(const Tensor& x, const Tensor& W1, const Tensor& W2) {
     return result;
 }
 
+Tensor embed(const Tensor& letters, const Tensor& positions, const std::vector<std::size_t>& ids) {
+    std::vector<std::size_t> pos(ids.size());
+    std::iota(pos.begin(), pos.end(), 0);
+    const Tensor e_letters = embedding(letters, ids);
+    const Tensor e_positions = embedding(positions, pos);
+
+    return  e_letters+e_positions;
+}
+
 int main() {
-    Block block(4);
-    std::vector<Tensor> params = {block.Wq, block.Wk, block.Wv, block.W1, block.W2};
+    GPT gpt(36, 64, 32, 2);
+    const std::vector<Tensor> params = gpt.params();
     for (std::size_t p = 0; p < params.size(); p++) {
         std::vector<double>& data = params[p].node->data;
         for (std::size_t i = 0; i < data.size(); i++) {
-            data[i] = (static_cast<double>((i + p) * 7 % 11) - 5.0) * 0.1;
+            data[i] = (static_cast<double>((i * i + p) * 7 % 11) - 5.0) * 0.1;
         }
     }
 
-    Tensor x(3, 4);
-    x.node->data = {1, 2, 0, -1,  0, 1, 3, 1,  2, -1, 1, 0};
-    const std::vector<std::size_t> targets = {0, 1, 2};
+    std::vector<std::size_t> ids;
+    std::vector<std::size_t> targets;
+    for (std::size_t i = 0; i < 64; i++) {
+        ids.push_back((i * i + 3) % 36);
+        targets.push_back((i * 5 + 1) % 36);
+    }
 
-    std::cout << "expect about: 1.18 2.10 -1.18 -1.36 / -0.25 0.81 2.61 0.71 / 1.30 -1.42 1.81 -1.17\n";
-    block.forward(x).print_data();
+    const Tensor scores = gpt.forward(ids);
+    const Tensor loss = cross_entropy(scores, targets);
+    backward(loss);
 
-    auto forward = [&]() { return cross_entropy(block.forward(x), targets); };
-    backward(forward());
-    auto loss_value = [&]() { return forward().node->data[0]; };
+    std::ofstream file("cpp_results.txt");
+    file << std::setprecision(17);
+    for (double value : loss.node->data) file << value << "\n";
+    for (double value : scores.node->data) file << value << "\n";
+    for (const Tensor& param : params) {
+        for (double value : param.node->grads) file << value << "\n";
+    }
 
-    std::cout << "worst errors, x then Wq Wk Wv W1 W2\n" << max_grad_error(x, loss_value) << "\n";
-    for (Tensor& param : params) std::cout << max_grad_error(param, loss_value) << "\n";
-
+    std::cout << "loss: " << loss.node->data[0] << "\nwrote cpp_results.txt\n";
     return 0;
 }
