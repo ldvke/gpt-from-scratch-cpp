@@ -3,6 +3,8 @@
 /main
 a.out
 *.exe
+.venv/
+cpp_results.txt
 
 # build leftovers
 *.o

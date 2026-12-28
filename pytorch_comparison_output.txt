@@ -1,0 +1,16 @@
+loss                 largest value  5.73e+00   worst difference 0.0e+00   ok
+scores               largest value  5.81e+00   worst difference 2.7e-14   ok
+letters grads        largest value  2.46e-01   worst difference 2.3e-15   ok
+positions grads      largest value  2.74e-01   worst difference 2.8e-15   ok
+block 0 Wk grads     largest value  5.15e-02   worst difference 7.8e-16   ok
+block 0 Wq grads     largest value  1.08e-01   worst difference 1.1e-15   ok
+block 0 Wv grads     largest value  2.62e-02   worst difference 6.9e-17   ok
+block 0 W1 grads     largest value  8.01e-03   worst difference 8.7e-18   ok
+block 0 W2 grads     largest value  1.46e-02   worst difference 2.1e-17   ok
+block 1 Wk grads     largest value  1.75e-03   worst difference 1.2e-17   ok
+block 1 Wq grads     largest value  8.25e-04   worst difference 4.9e-18   ok
+block 1 Wv grads     largest value  3.39e-03   worst difference 6.5e-18   ok
+block 1 W1 grads     largest value  8.58e-03   worst difference 8.7e-18   ok
+block 1 W2 grads     largest value  1.96e-02   worst difference 9.5e-18   ok
+W grads              largest value  2.75e-01   worst difference 1.6e-16   ok
+EVERYTHING MATCHES
