@@ -12,8 +12,11 @@
 #include <algorithm>
 #include <cctype>
 #include <random>
+#include <limits>
 
-enum class Operator { NONE, ADD, MATMUL, CROSS_ENTROPY };
+const double NEGATIVE_INF = -std::numeric_limits<double>::infinity();
+
+enum class Operator { NONE, ADD, MATMUL, CROSS_ENTROPY, EMBEDDING, RELU, LAYER_NORM, TRANSPOSE, SCALE, CAUSAL_MASK, SOFTMAX };
 
 struct TensorNode {
     std::size_t rows = 0;
@@ -24,6 +27,9 @@ struct TensorNode {
     Operator op = Operator::NONE;
     std::vector<double> probs = {};
     std::vector<std::size_t> targets = {};
+    std::vector<std::size_t> ids = {};
+    std::vector<double> spreads = {};
+    double factor = 1.0;
     
     double& data_at(std::size_t row, std::size_t col) {
         return this->data[(row*this->cols)+col];
@@ -81,6 +87,27 @@ struct Tensor {
             }
             std::cout << "\n";
         }
+    }
+};
+
+Tensor layer_norm(const Tensor& x);
+Tensor attention(const Tensor& x, const Tensor& Wk, const Tensor& Wq, const Tensor& Wv);
+Tensor mlp(const Tensor& x, const Tensor& W1, const Tensor& W2);
+Tensor operator+(const Tensor& a, const Tensor& b);
+
+struct Block {
+    Tensor Wk;
+    Tensor Wq;
+    Tensor Wv;
+    Tensor W1;
+    Tensor W2;
+
+    explicit Block(std::size_t size) : 
+    Wk(size, size), Wq(size, size), Wv(size, size), W1(size, 4*size), W2(4*size, size) {}
+
+    Tensor forward(const Tensor& x) const {
+        const Tensor h = x + attention(layer_norm(x), Wk, Wq, Wv);
+        return (h + mlp(layer_norm(h), W1, W2));
     }
 };
 
@@ -160,6 +187,102 @@ void backward_step(const TensorNode& node) {
                     scores.grad_at(row, col) += ((said-wanted)/scores.rows)*node.grads[0];
                 }
             }
+            break;
+        }
+        case Operator::EMBEDDING: {
+            TensorNode& table = *node.inputs[0];
+
+            for (std::size_t row=0; row<node.ids.size(); row++) {
+                for (std::size_t col=0; col<table.cols; col++) {
+                    table.grad_at(node.ids[row], col) += node.grad_at(row, col);
+                }
+            }
+
+            break;
+        }
+        case Operator::RELU: {
+            TensorNode& input = *node.inputs[0];
+
+            for (std::size_t row=0; row<node.rows; row++) {
+                for (std::size_t col=0; col<node.cols; col++) {
+                    if (input.data_at(row, col)>0) {
+                        input.grad_at(row, col) += node.grad_at(row, col);
+                    }
+                }
+            }
+
+            break;
+        }
+        case Operator::LAYER_NORM: {
+            TensorNode& input = *node.inputs[0];
+
+            for (std::size_t row=0; row<node.rows; row++) {
+                double average_grad = 0;
+                double average_product = 0;
+
+               for (std::size_t col=0; col<node.cols; col++) {
+                    average_grad += node.grad_at(row, col);
+                    average_product += node.grad_at(row, col)*node.data_at(row, col);
+                }
+                average_grad /= node.cols;
+                average_product /= node.cols;
+
+                for (std::size_t col=0; col<node.cols; col++) {
+                    const double direct = node.grad_at(row, col);
+                    const double through_spread = node.data_at(row, col)*average_product;
+                    input.grad_at(row, col) += (direct-average_grad-through_spread)/node.spreads[row];
+                }
+            }
+        break;
+        }
+        case Operator::TRANSPOSE: {
+            TensorNode& input = *node.inputs[0];
+
+            for (std::size_t row=0; row<node.rows; row++) {
+                for (std::size_t col=0; col<node.cols; col++) {
+                    input.grad_at(col, row) += node.grad_at(row, col);
+                }
+            }
+
+            break;
+        }
+        case Operator::SCALE: {
+            TensorNode& input = *node.inputs[0];
+
+            for (std::size_t row=0; row<node.rows; row++) {
+                for (std::size_t col=0; col<node.cols; col++) {
+                    input.grad_at(row, col) += (node.grad_at(row, col)*node.factor);
+                }
+            }
+
+            break;
+        }
+        case Operator::CAUSAL_MASK: {
+            TensorNode& input = *node.inputs[0];
+
+            for (std::size_t row=0; row<node.rows; row++) {
+                for (std::size_t col=0; col<row+1; col++) {
+                    input.grad_at(row, col) += node.grad_at(row, col);
+                }
+            }
+
+            break;
+        }
+        case Operator::SOFTMAX: {
+            TensorNode& input = *node.inputs[0];
+
+            for (std::size_t row = 0; row < node.rows; row++) {
+                double row_average = 0.0;
+                for (std::size_t col = 0; col < node.cols; col++) {
+                    row_average += (node.data_at(row, col)*node.grad_at(row, col));
+                }
+
+                for (std::size_t col = 0; col < node.cols; col++) {
+                    const double share = node.data_at(row, col);
+                    input.grad_at(row, col) += (share*(node.grad_at(row, col)-row_average));
+                }
+            }
+
             break;
         }
         case Operator::NONE:
@@ -242,6 +365,9 @@ Tensor softmax(const Tensor& scores) {
         }
     }
 
+    probs.node->op = Operator::SOFTMAX;
+    probs.node->inputs = {scores.node};
+
     return probs;
 }
 
@@ -306,65 +432,170 @@ std::size_t sample(const Tensor& probs, std::mt19937& rng) {
     return dice(rng);
 }
 
+Tensor embedding(const Tensor& table, const std::vector<std::size_t>& ids) {
+    Tensor t(ids.size(), table.node->cols);
+
+    for (std::size_t row=0; row<ids.size(); row++) {
+        if (ids[row] >= table.node->rows) throw std::invalid_argument("embeddings: embeddings table rows must match character id.");
+        for (std::size_t col=0; col<table.node->cols; col++) {
+            t.data_at(row, col) = table.data_at(ids[row], col);
+        }
+    }
+    t.node->op = Operator::EMBEDDING;
+    t.node->inputs = {table.node};
+    t.node->ids = ids;
+
+    return t;
+}
+
+Tensor relu(const Tensor& x) {
+    Tensor t(x.node->rows, x.node->cols);
+
+    for (std::size_t row=0; row<x.node->rows; row++) {
+        for (std::size_t col=0; col<x.node->cols; col++) {
+            const double x_data = x.data_at(row, col);
+            t.data_at(row, col) = (x_data>0) ? x_data : 0.0;
+        }
+    }
+
+    t.node->op = Operator::RELU;
+    t.node->inputs = {x.node};
+
+    return t;
+}
+
+Tensor layer_norm (const Tensor& x) {
+    std::size_t x_cols = x.node->cols;
+    Tensor t(x.node->rows, x_cols);
+
+    for (std::size_t row=0; row<x.node->rows; row++) {
+        double average = 0;
+
+        for (std::size_t col=0; col<x_cols; col++) {
+            average += x.data_at(row, col);
+        }
+
+        average /= x_cols;
+        double variance = 0;
+        
+        for (std::size_t col=0; col<x_cols; col++) {
+            double val = x.data_at(row, col)-average;
+            variance += (val*val);
+        }
+
+        variance /= x_cols;
+        double spread = std::sqrt(variance + 1e-5);
+        t.node->spreads.push_back(spread);
+
+        for (std::size_t col=0; col<x_cols; col++) {
+            t.data_at(row, col) = (x.data_at(row, col)-average)/spread;
+        }
+    }
+
+    t.node->op = Operator::LAYER_NORM;
+    t.node->inputs = {x.node};
+
+    return t;
+}
+
+Tensor transpose(const Tensor& x) {
+    Tensor t(x.node->cols, x.node->rows);
+
+    for (std::size_t row=0; row<x.node->rows; row++) {
+        for (std::size_t col=0; col<x.node->cols; col++) {
+            t.data_at(col, row) = x.data_at(row, col);
+        }
+    }
+
+    t.node->op = Operator::TRANSPOSE;
+    t.node->inputs = {x.node};
+
+    return t;
+}
+
+Tensor scale(const Tensor& x, double factor) {
+    Tensor t(x.node->rows, x.node->cols);
+
+    for (std::size_t row=0; row<x.node->rows; row++) {
+        for (std::size_t col=0; col<x.node->cols; col++) {
+            t.data_at(row, col) = (x.data_at(row, col)*factor);
+        }
+    }
+
+    t.node->op = Operator::SCALE;
+    t.node->inputs = {x.node};
+    t.node->factor = factor;
+
+    return t;
+}
+
+Tensor causal_mask(const Tensor& scores) {
+    if (scores.node->rows != scores.node->cols) throw std::invalid_argument("causal_mask: matrix must be square for attention.");
+
+    double len = scores.node->rows;
+    Tensor t(len, len);
+    t.node->data = scores.node->data;
+
+    for (std::size_t row=0; row<len; row++) {
+        for (std::size_t col=row+1; col<len; col++) {
+            t.data_at(row, col) = NEGATIVE_INF; 
+        }
+    }
+
+    t.node->op = Operator::CAUSAL_MASK;
+    t.node->inputs = {scores.node};
+
+    return t;
+}
+
+Tensor attention(const Tensor& x, const Tensor& Wk, const Tensor& Wq, const Tensor& Wv) {
+    Tensor keys = matmul(x, Wk);
+    Tensor queries = matmul(x, Wq);
+    Tensor values = matmul(x, Wv);
+    const double factor = 1.0/std::sqrt(keys.node->cols);
+
+    keys = transpose(keys);
+    Tensor scores = matmul(queries, keys);
+    scores = scale(scores, factor);
+    scores = causal_mask(scores);
+    scores = softmax(scores);
+
+    scores = matmul(scores, values);
+
+    return scores;
+}
+
+Tensor mlp(const Tensor& x, const Tensor& W1, const Tensor& W2) {
+    const Tensor t = matmul(x, W1);
+    const Tensor hidden = relu(t);
+    Tensor result = matmul(hidden, W2);
+
+    return result;
+}
+
 int main() {
-    std::ifstream file("input.txt");
-    if (!file) {
-        std::cout << "could not open input.txt, is it next to tensor.cpp?\n";
-        return 1;
-    }
-    const std::string raw((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-
-    const std::string text = to_lowercase(raw);
-    const std::string vocab = make_vocab(text);
-    const std::vector<std::size_t> ids = encode(text, vocab);
-    std::cout << text.size() << " characters, " << vocab.size() << " different ones\n";
-
-    const std::vector<std::size_t> inputs(ids.begin(), ids.end() - 1);
-    const std::vector<std::size_t> targets(ids.begin() + 1, ids.end());
-    const double learning_rate = 100.0;
-
-    const Tensor x = one_hot(inputs, vocab.size());
-    Tensor W(vocab.size(), vocab.size());
-
-    for (int step = 0; step <= 200; step++) {
-        Tensor loss = cross_entropy(matmul(x, W), targets);
-        backward(loss);
-
-        if (step % 20 == 0) {
-            std::cout << "step " << step << "  loss " << loss.data_at(0, 0) << std::endl;
-        }
-
-        for (std::size_t i = 0; i < W.node->data.size(); i++) {
-            W.node->data[i] -= learning_rate * W.node->grads[i];
-            W.node->grads[i] = 0;
+    Block block(4);
+    std::vector<Tensor> params = {block.Wq, block.Wk, block.Wv, block.W1, block.W2};
+    for (std::size_t p = 0; p < params.size(); p++) {
+        std::vector<double>& data = params[p].node->data;
+        for (std::size_t i = 0; i < data.size(); i++) {
+            data[i] = (static_cast<double>((i + p) * 7 % 11) - 5.0) * 0.1;
         }
     }
 
-    // the 3 likeliest letters after each of these
-    for (const char c : std::string("tqa ")) {
-        const Tensor probs = softmax(matmul(one_hot(encode(std::string(1, c), vocab), vocab.size()), W));
-        std::vector<std::size_t> order(vocab.size());
-        for (std::size_t i = 0; i < order.size(); i++) order[i] = i;
-        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            return probs.data_at(0, a) > probs.data_at(0, b);
-        });
+    Tensor x(3, 4);
+    x.node->data = {1, 2, 0, -1,  0, 1, 3, 1,  2, -1, 1, 0};
+    const std::vector<std::size_t> targets = {0, 1, 2};
 
-        std::cout << "after [" << c << "]:";
-        for (std::size_t i = 0; i < 3; i++) {
-            std::cout << "  [" << vocab[order[i]] << "] " << 100 * probs.data_at(0, order[i]) << "%";
-        }
-        std::cout << "\n";
-    }
+    std::cout << "expect about: 1.18 2.10 -1.18 -1.36 / -0.25 0.81 2.61 0.71 / 1.30 -1.42 1.81 -1.17\n";
+    block.forward(x).print_data();
 
-    std::mt19937 rng(42);
-    std::size_t id = encode("t", vocab)[0];
+    auto forward = [&]() { return cross_entropy(block.forward(x), targets); };
+    backward(forward());
+    auto loss_value = [&]() { return forward().node->data[0]; };
 
-    std::cout << "\n";
-    for (int i = 0; i < 300; i++) {
-        std::cout << vocab[id];
-        id = sample(softmax(matmul(one_hot({id}, vocab.size()), W)), rng);
-    }
-    std::cout << "\n";
+    std::cout << "worst errors, x then Wq Wk Wv W1 W2\n" << max_grad_error(x, loss_value) << "\n";
+    for (Tensor& param : params) std::cout << max_grad_error(param, loss_value) << "\n";
 
     return 0;
 }
