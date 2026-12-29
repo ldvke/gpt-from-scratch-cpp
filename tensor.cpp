@@ -149,6 +149,41 @@ struct GPT {
     }
 };
 
+struct Adam {
+    std::vector<std::vector<double>> m;
+    std::vector<std::vector<double>> v;
+    double rate;
+    int t = 0;
+    
+
+    Adam(const std::vector<Tensor>& params, double rate) : rate(rate) {
+        for (const Tensor& param : params) {
+            m.emplace_back(param.node->data.size(), 0.0);
+            v.emplace_back(param.node->data.size(), 0.0);
+        }
+    }
+
+    void step(const std::vector<Tensor>& params) {
+        t++;
+        const double fix_m = 1.0 - std::pow(0.9, t);
+        const double fix_v = 1.0 - std::pow(0.999, t);
+
+        for (size_t p=0; p<params.size(); p++) {
+            std::vector<double>& data = params[p].node->data;
+            std::vector<double>& grads = params[p].node->grads;
+            for (size_t i=0; i<data.size(); i++) {
+                const double grad = grads[i];
+                m[p][i] = 0.9 * m[p][i] + 0.1 * grad;
+                v[p][i] = 0.999 * v[p][i] + 0.001 * grad * grad;
+                const double m_hat = m[p][i] / fix_m;
+                const double v_hat = v[p][i] / fix_v;
+                data[i] -= rate*m_hat / (std::sqrt(v_hat) + 1e-8);
+                grads[i] = 0.0;
+            }
+        }
+    }
+};
+
 Tensor operator+(const Tensor& t1, const Tensor& t2) {
     if (t1.node->cols != t2.node->cols || t1.node->rows != t2.node->rows) throw std::invalid_argument("operator+: attempted to add two tensors of different sizes");
 
@@ -621,34 +656,64 @@ Tensor embed(const Tensor& letters, const Tensor& positions, const std::vector<s
 }
 
 int main() {
-    GPT gpt(36, 64, 32, 2);
-    const std::vector<Tensor> params = gpt.params();
-    for (std::size_t p = 0; p < params.size(); p++) {
-        std::vector<double>& data = params[p].node->data;
-        for (std::size_t i = 0; i < data.size(); i++) {
-            data[i] = (static_cast<double>((i * i + p) * 7 % 11) - 5.0) * 0.1;
+    std::ifstream file("stories.txt");
+    if (!file) throw std::runtime_error("could not open input.txt");
+    std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    const std::string robot_chars = "[]=>_/+|0123456789";
+    const std::string vocab = make_vocab(text + robot_chars);
+    std::cout << vocab.size() << std::endl;
+    const std::vector<std::size_t> all = encode(text, vocab);
+    const std::size_t cut = all.size() * 9 / 10;    // train before this, test after it
+    const std::size_t length = 64;
+
+    GPT gpt(vocab.size(), length, 64, 4);
+    std::vector<Tensor> params = gpt.params();
+    std::mt19937 rng(1);
+    std::normal_distribution<double> small(0.0, 0.1);
+    for (Tensor& param : params) {
+        for (double& value : param.node->data) value = small(rng);
+    }
+    Adam adam(params, 0.001);
+
+    // loss on one chunk of text, starting at `start`
+    auto chunk_loss = [&](std::size_t start) {
+        const std::vector<std::size_t> ids(all.begin() + start, all.begin() + start + length);
+        const std::vector<std::size_t> targets(all.begin() + start + 1, all.begin() + start + length + 1);
+        return cross_entropy(gpt.forward(ids), targets);
+    };
+
+    // average loss on the text it never trains on
+    auto unseen_loss = [&]() {
+        double total = 0.0;
+        std::size_t count = 0;
+        const std::size_t jump = (all.size() - cut) / 200;
+        for (std::size_t start = cut; start + length < all.size(); start += jump) {
+            total += chunk_loss(start).node->data[0];
+            count++;
         }
+        return total / count;
+    };
+
+    std::uniform_int_distribution<std::size_t> pick(0, cut - length - 1);
+
+    for (int turn = 0; turn <= 10000; turn++) {
+        if (turn % 1000 == 0) std::cout << turn << ": " << unseen_loss() << std::endl;
+
+        const Tensor loss = chunk_loss(pick(rng));
+        backward(loss);
+        adam.step(params);
     }
 
-    std::vector<std::size_t> ids;
-    std::vector<std::size_t> targets;
-    for (std::size_t i = 0; i < 64; i++) {
-        ids.push_back((i * i + 3) % 36);
-        targets.push_back((i * 5 + 1) % 36);
+    std::string written = "the ";
+    for (int i = 0; i < 300; i++) {
+        const std::size_t start = written.size() > length ? written.size() - length : 0;
+        const Tensor probs = softmax(gpt.forward(encode(written.substr(start), vocab)));
+        std::discrete_distribution<std::size_t> next(probs.node->data.end() - vocab.size(), probs.node->data.end());
+        written += vocab[next(rng)];
     }
+    std::cout << written << "\n";
 
-    const Tensor scores = gpt.forward(ids);
-    const Tensor loss = cross_entropy(scores, targets);
-    backward(loss);
-
-    std::ofstream file("cpp_results.txt");
-    file << std::setprecision(17);
-    for (double value : loss.node->data) file << value << "\n";
-    for (double value : scores.node->data) file << value << "\n";
-    for (const Tensor& param : params) {
-        for (double value : param.node->grads) file << value << "\n";
-    }
-
-    std::cout << "loss: " << loss.node->data[0] << "\nwrote cpp_results.txt\n";
     return 0;
 }

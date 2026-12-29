@@ -5,6 +5,7 @@ a.out
 *.exe
 .venv/
 cpp_results.txt
+stories.txt
 
 # build leftovers
 *.o
