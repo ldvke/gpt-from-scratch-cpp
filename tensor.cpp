@@ -14,6 +14,8 @@
 #include <cctype>
 #include <random>
 #include <limits>
+#include <filesystem>
+#include <numeric>
 
 const double NEGATIVE_INF = -std::numeric_limits<double>::infinity();
 
@@ -31,7 +33,7 @@ struct TensorNode {
     std::vector<std::size_t> ids = {};
     std::vector<double> spreads = {};
     double factor = 1.0;
-    
+
     double& data_at(std::size_t row, std::size_t col) {
         return this->data[(row*this->cols)+col];
     }
@@ -52,7 +54,7 @@ struct TensorNode {
 struct Tensor {
     std::shared_ptr<TensorNode> node;
 
-    Tensor(std::size_t num_rows, std::size_t num_cols) 
+    Tensor(std::size_t num_rows, std::size_t num_cols)
     : node(std::make_shared<TensorNode>(num_rows, num_cols, std::vector<double>(num_cols*num_rows), std::vector<double>(num_cols*num_rows))) {}
 
     double& data_at(std::size_t row, std::size_t col) {
@@ -103,7 +105,7 @@ struct Block {
     Tensor W1;
     Tensor W2;
 
-    explicit Block(std::size_t size) : 
+    explicit Block(std::size_t size) :
     Wk(size, size), Wq(size, size), Wv(size, size), W1(size, 4*size), W2(4*size, size) {}
 
     Tensor forward(const Tensor& x) const {
@@ -144,7 +146,7 @@ struct GPT {
             v.push_back(block.W2);
         }
         v.push_back(W);
-        
+
         return v;
     }
 };
@@ -154,7 +156,7 @@ struct Adam {
     std::vector<std::vector<double>> v;
     double rate;
     int t = 0;
-    
+
 
     Adam(const std::vector<Tensor>& params, double rate) : rate(rate) {
         for (const Tensor& param : params) {
@@ -183,6 +185,30 @@ struct Adam {
         }
     }
 };
+
+void save(const std::vector<Tensor>& params, const std::string& path) {
+    const std::string temp = path + ".tmp";
+    {
+        std::ofstream out(temp, std::ios::binary);
+        if (!out) throw std::runtime_error("could not open " + temp);
+        for (const Tensor& param : params) {
+            const std::vector<double>& data = param.node->data;
+            out.write(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(double));
+        }
+        if (!out) throw std::runtime_error("could not write " + temp);
+    }
+    std::filesystem::rename(temp, path);   // a half-written file never replaces a good one
+}
+
+void load(const std::vector<Tensor>& params, const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("could not open " + path);
+    for (const Tensor& param : params) {
+        std::vector<double>& data = param.node->data;
+        in.read(reinterpret_cast<char*>(data.data()), data.size() * sizeof(double));
+    }
+    if (!in) throw std::runtime_error(path + " is too short for this model");
+}
 
 Tensor operator+(const Tensor& t1, const Tensor& t2) {
     if (t1.node->cols != t2.node->cols || t1.node->rows != t2.node->rows) throw std::invalid_argument("operator+: attempted to add two tensors of different sizes");
@@ -229,7 +255,7 @@ void backward_step(const TensorNode& node) {
             for (std::size_t i=0; i<node.grads.size(); i++) {
                 t1->grads[i] += node.grads[i];
                 t2->grads[i] += node.grads[i];
-            } 
+            }
             break;
         }
         case Operator::MATMUL: {
@@ -239,9 +265,9 @@ void backward_step(const TensorNode& node) {
             for (std::size_t row=0; row<t1->rows; row++) {
                 for (std::size_t col_a=0; col_a<t1->cols; col_a++) {
                     for (std::size_t col_b=0; col_b<t2->cols; col_b++) {
-                        t1->grads[(row*t1->cols)+col_a] += 
+                        t1->grads[(row*t1->cols)+col_a] +=
                             t2->data[(col_a*t2->cols)+col_b]*node.grads[(row*node.cols)+col_b];
-                        t2->grads[(col_a*t2->cols)+col_b] += 
+                        t2->grads[(col_a*t2->cols)+col_b] +=
                             t1->data[(row*t1->cols)+col_a]*node.grads[(row*node.cols)+col_b];
                     }
                 }
@@ -446,7 +472,7 @@ Tensor softmax(const Tensor& scores) {
 
 Tensor cross_entropy(const Tensor& scores, const std::vector<std::size_t>& targets) {
     if (targets.size() != scores.node->rows) throw std::invalid_argument("cross_entropy: target size does not match num rows in scores");
-    
+
     Tensor probs = softmax(scores);
 
     double sum_ln = 0;
@@ -499,7 +525,7 @@ std::string to_lowercase(std::string text) {
 
 std::size_t sample(const Tensor& probs, std::mt19937& rng) {
     if (probs.node->rows != 1) throw std::invalid_argument("sample: probability tensor must be of a single row.");
-    
+
     std::discrete_distribution<std::size_t> dice(probs.node->data.begin(), probs.node->data.end());
 
     return dice(rng);
@@ -550,7 +576,7 @@ Tensor layer_norm (const Tensor& x) {
 
         average /= x_cols;
         double variance = 0;
-        
+
         for (std::size_t col=0; col<x_cols; col++) {
             double val = x.data_at(row, col)-average;
             variance += (val*val);
@@ -611,7 +637,7 @@ Tensor causal_mask(const Tensor& scores) {
 
     for (std::size_t row=0; row<len; row++) {
         for (std::size_t col=row+1; col<len; col++) {
-            t.data_at(row, col) = NEGATIVE_INF; 
+            t.data_at(row, col) = NEGATIVE_INF;
         }
     }
 
@@ -655,9 +681,10 @@ Tensor embed(const Tensor& letters, const Tensor& positions, const std::vector<s
     return  e_letters+e_positions;
 }
 
+#ifndef CHAT
 int main() {
     std::ifstream file("stories.txt");
-    if (!file) throw std::runtime_error("could not open input.txt");
+    if (!file) throw std::runtime_error("could not open stories.txt");
     std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
@@ -666,9 +693,9 @@ int main() {
     std::cout << vocab.size() << std::endl;
     const std::vector<std::size_t> all = encode(text, vocab);
     const std::size_t cut = all.size() * 9 / 10;    // train before this, test after it
-    const std::size_t length = 64;
+    const std::size_t length = 256;
 
-    GPT gpt(vocab.size(), length, 64, 4);
+    GPT gpt(vocab.size(), length, 128, 4);
     std::vector<Tensor> params = gpt.params();
     std::mt19937 rng(1);
     std::normal_distribution<double> small(0.0, 0.1);
@@ -698,13 +725,17 @@ int main() {
 
     std::uniform_int_distribution<std::size_t> pick(0, cut - length - 1);
 
-    for (int turn = 0; turn <= 10000; turn++) {
-        if (turn % 1000 == 0) std::cout << turn << ": " << unseen_loss() << std::endl;
+    for (int turn = 0; turn <= 30000; turn++) {
+        if (turn % 1000 == 0) {
+            std::cout << turn << ": " << unseen_loss() << std::endl;
+            save(params, "weights.bin");
+        }
 
         const Tensor loss = chunk_loss(pick(rng));
         backward(loss);
         adam.step(params);
     }
+    save(params, "weights.bin");
 
     std::string written = "the ";
     for (int i = 0; i < 300; i++) {
@@ -717,3 +748,38 @@ int main() {
 
     return 0;
 }
+#endif
+
+#ifdef CHAT
+int main() {
+    std::ifstream file("stories.txt");
+    if (!file) throw std::runtime_error("could not open stories.txt");
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const std::string robot_chars = "[]=>_/+|0123456789";
+    const std::string vocab = make_vocab(text + robot_chars);   // same alphabet as training
+
+    const std::size_t length = 256;
+    GPT gpt(vocab.size(), length, 128, 4);
+    load(gpt.params(), "weights_stories.bin");
+    std::mt19937 rng(42);
+
+    std::string line;
+    while (std::cout << "\nyou: " && std::getline(std::cin, line)) {
+        std::string written;
+        for (char c : line) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (vocab.find(c) != std::string::npos) written += c;   // skip letters it doesn't know
+        }
+        if (written.empty()) continue;
+        const std::size_t prompt_size = written.size();
+        for (int i = 0; i < 200; i++) {
+            const std::size_t start = written.size() > length ? written.size() - length : 0;
+            const Tensor probs = softmax(scale(gpt.forward(encode(written.substr(start), vocab)), 3.0));
+            std::discrete_distribution<std::size_t> next(probs.node->data.end() - vocab.size(), probs.node->data.end());
+            written += vocab[next(rng)];
+        }
+        std::cout << "gpt: " << written.substr(prompt_size) << "\n";
+    }
+    return 0;
+}
+#endif

@@ -14,3 +14,11 @@ stories.txt
 
 # editor settings
 .vscode/
+*.bin
+*.bin.tmp
+*.log
+stories.txt
+.venv/
+/tensor
+/chat
+/main
